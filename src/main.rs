@@ -29,6 +29,37 @@ async fn fetch_and_convert_to_data_url(url: &str) -> Result<String> {
 	Ok(format!("data:{};base64,{}", mime_type, base64_data))
 }
 
+const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+const PLAYERCTLD: &str = "org.mpris.MediaPlayer2.playerctld";
+
+static SESSION: tokio::sync::OnceCell<Connection> = tokio::sync::OnceCell::const_new();
+
+async fn session() -> Result<&'static Connection> {
+	Ok(SESSION.get_or_try_init(Connection::session).await?)
+}
+
+async fn player_proxy(conn: &Connection, name: String) -> Result<Proxy<'static>> {
+	Ok(Proxy::new(
+		conn,
+		name,
+		"/org/mpris/MediaPlayer2",
+		"org.mpris.MediaPlayer2.Player",
+	)
+	.await?)
+}
+
+async fn playback_status(conn: &Connection, name: &str) -> Option<String> {
+	player_proxy(conn, name.to_owned())
+		.await
+		.ok()?
+		.get_property("PlaybackStatus")
+		.await
+		.ok()
+}
+
+/// Picks the player to control: playerctld when it is running (it tracks the most
+/// recently active player, as desktop media controls do), otherwise the first
+/// player that is playing, otherwise the first player.
 async fn find_active_player(conn: &Connection) -> Result<String> {
 	let proxy = Proxy::new(
 		conn,
@@ -39,25 +70,34 @@ async fn find_active_player(conn: &Connection) -> Result<String> {
 	.await?;
 
 	let names: Vec<String> = proxy.call("ListNames", &()).await?;
-	names
+	let players: Vec<String> = names
 		.into_iter()
-		.find(|name| name.starts_with("org.mpris.MediaPlayer2."))
+		.filter(|name| name.starts_with(MPRIS_PREFIX))
+		.collect();
+
+	// playerctld stays on the bus with no players left; its properties then fail.
+	if players.iter().any(|name| name == PLAYERCTLD)
+		&& playback_status(conn, PLAYERCTLD).await.is_some()
+	{
+		return Ok(PLAYERCTLD.to_owned());
+	}
+
+	for name in players.iter().filter(|name| *name != PLAYERCTLD) {
+		if playback_status(conn, name).await.as_deref() == Some("Playing") {
+			return Ok(name.clone());
+		}
+	}
+
+	players
+		.into_iter()
+		.find(|name| name != PLAYERCTLD)
 		.ok_or_else(|| anyhow::anyhow!("No MPRIS players found"))
 }
 
 async fn get_mpris_proxy() -> Result<Proxy<'static>> {
-	let conn = Connection::session().await?;
-	let player_name = find_active_player(&conn).await?;
-
-	let proxy = Proxy::new(
-		&conn,
-		player_name,
-		"/org/mpris/MediaPlayer2",
-		"org.mpris.MediaPlayer2.Player",
-	)
-	.await?;
-
-	Ok(proxy)
+	let conn = session().await?;
+	let player_name = find_active_player(conn).await?;
+	player_proxy(conn, player_name).await
 }
 
 async fn call_mpris_method(method: &str) -> Result<()> {
@@ -123,15 +163,24 @@ async fn change_volume(instance: &Instance, delta: f64) -> Result<()> {
 	Ok(())
 }
 
+static ART_CACHE: tokio::sync::Mutex<Option<(String, String)>> =
+	tokio::sync::Mutex::const_new(None);
+
 async fn get_album_art(metadata: Option<&Value<'_>>) -> Option<String> {
-	fetch_and_convert_to_data_url(
-		&metadata?
-			.downcast_ref::<zvariant::Dict>()
-			.and_then(|dict| dict.get::<str, str>("mpris:artUrl").ok().flatten())
-			.map(|url| url.to_string())?,
-	)
-	.await
-	.ok()
+	let url = metadata?
+		.downcast_ref::<zvariant::Dict>()
+		.and_then(|dict| dict.get::<str, str>("mpris:artUrl").ok().flatten())
+		.map(|url| url.to_string())?;
+
+	let mut cache = ART_CACHE.lock().await;
+	if let Some((cached_url, data)) = cache.as_ref()
+		&& *cached_url == url
+	{
+		return Some(data.clone());
+	}
+	let data = fetch_and_convert_to_data_url(&url).await.ok()?;
+	*cache = Some((url, data.clone()));
+	Some(data)
 }
 
 async fn update_play_pause(instance: &Instance, image: Option<String>) -> OpenActionResult<()> {
@@ -193,8 +242,10 @@ async fn update_all() {
 	}
 }
 
-async fn watch_album_art() {
-	let connection = match Connection::session().await {
+/// Refreshes every visible action whenever any player changes or appears/disappears,
+/// so the actions follow the active player rather than the one found at startup.
+async fn watch_players() {
+	let connection = match session().await {
 		Ok(conn) => conn,
 		Err(error) => {
 			log::error!("Failed to connect to DBus session: {}", error);
@@ -202,136 +253,70 @@ async fn watch_album_art() {
 		}
 	};
 
-	loop {
-		update_all().await;
+	let dbus_proxy = match DBusProxy::new(connection).await {
+		Ok(proxy) => proxy,
+		Err(error) => {
+			log::error!("Failed to create DBus proxy: {}", error);
+			return;
+		}
+	};
 
-		let player_name = match find_active_player(&connection).await {
-			Ok(name) => name,
-			Err(_) => {
-				tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-				continue;
-			}
-		};
-
-		let dbus_proxy = match DBusProxy::new(&connection).await {
-			Ok(proxy) => proxy,
-			Err(error) => {
-				log::error!("Failed to create DBus proxy: {}", error);
-				return;
-			}
-		};
-
-		let signal_rule = match MatchRule::builder()
+	let rules = [
+		MatchRule::builder()
 			.msg_type(MessageType::Signal)
 			.interface("org.freedesktop.DBus.Properties")
 			.and_then(|b| b.member("PropertiesChanged"))
 			.and_then(|b| b.path("/org/mpris/MediaPlayer2"))
-			.and_then(|b| b.sender(player_name.as_str()))
-			.map(|b| b.build())
-		{
-			Ok(rule) => rule,
+			.map(|b| b.build()),
+		MatchRule::builder()
+			.msg_type(MessageType::Signal)
+			.interface("org.freedesktop.DBus")
+			.and_then(|b| b.member("NameOwnerChanged"))
+			.map(|b| b.build()),
+	];
+	for rule in rules {
+		match rule {
+			Ok(rule) => {
+				if let Err(error) = dbus_proxy.add_match_rule(rule).await {
+					log::error!("Failed to add match rule: {}", error);
+				}
+			}
+			Err(error) => log::error!("Failed to build match rule: {}", error),
+		}
+	}
+
+	let mut stream = MessageStream::from(connection);
+	update_all().await;
+
+	while let Some(msg_result) = stream.next().await {
+		let msg = match msg_result {
+			Ok(m) => m,
 			Err(error) => {
-				log::error!("Failed to build match rule: {}", error);
+				log::error!("Error receiving message: {}", error);
 				continue;
 			}
 		};
 
-		if let Err(error) = dbus_proxy.add_match_rule(signal_rule).await {
-			log::error!("Failed to add match rule: {}", error);
-			continue;
-		}
-
-		let name_owner_rule = MatchRule::builder()
-			.msg_type(MessageType::Signal)
-			.interface("org.freedesktop.DBus")
-			.and_then(|b| b.member("NameOwnerChanged"))
-			.map(|b| b.build());
-
-		if let Ok(rule) = name_owner_rule {
-			let _ = dbus_proxy.add_match_rule(rule).await;
-		}
-
-		let mut stream = MessageStream::from(&connection);
-
-		while let Some(msg_result) = stream.next().await {
-			let msg = match msg_result {
-				Ok(m) => m,
-				Err(error) => {
-					log::error!("Error receiving message: {}", error);
-					continue;
-				}
-			};
-
-			let header = match msg.header() {
-				Ok(h) => h,
-				Err(error) => {
-					log::error!("Failed to get message header: {}", error);
-					continue;
-				}
-			};
-
-			let member = header.member().ok().flatten().map(|m| m.to_string());
-			if member.as_deref() == Some("NameOwnerChanged") {
-				if let Ok((name, _old_owner, new_owner)) = msg.body::<(String, String, String)>()
-					&& name == player_name
-					&& new_owner.is_empty()
-				{
-					break;
-				}
-				continue;
-			} else if member.as_deref() != Some("PropertiesChanged") {
+		let header = match msg.header() {
+			Ok(h) => h,
+			Err(error) => {
+				log::error!("Failed to get message header: {}", error);
 				continue;
 			}
+		};
 
-			let body: Result<(String, HashMap<String, Value>, Vec<String>), _> = msg.body();
-			let (interface, changed_properties, _) = match body {
-				Ok(b) => b,
-				Err(error) => {
-					log::error!("Error reading message body: {}", error);
-					continue;
-				}
-			};
+		let relevant = match header.member().ok().flatten().map(|m| m.as_str()) {
+			Some("NameOwnerChanged") => msg
+				.body::<(String, String, String)>()
+				.is_ok_and(|(name, _, _)| name.starts_with(MPRIS_PREFIX)),
+			Some("PropertiesChanged") => msg
+				.body::<(String, HashMap<String, Value>, Vec<String>)>()
+				.is_ok_and(|(interface, _, _)| interface == "org.mpris.MediaPlayer2.Player"),
+			_ => false,
+		};
 
-			if interface != "org.mpris.MediaPlayer2.Player" {
-				continue;
-			}
-
-			if let Some(playback_status_value) = changed_properties.get("PlaybackStatus")
-				&& playback_status_value.downcast_ref::<str>() == Some("Stopped")
-			{
-				update_all().await;
-				continue;
-			}
-
-			let album_art_url = get_album_art(changed_properties.get("Metadata")).await;
-
-			if album_art_url.is_some() {
-				for instance in visible_instances(PlayPauseAction::UUID).await {
-					if let Err(error) = update_play_pause(&instance, album_art_url.clone()).await {
-						log::error!("Failed to update PlayPause: {}", error);
-					}
-				}
-			}
-
-			if changed_properties.contains_key("LoopStatus") {
-				for instance in visible_instances(RepeatAction::UUID).await {
-					if let Err(error) =
-						update_repeat(&instance, changed_properties.get("LoopStatus")).await
-					{
-						log::error!("Failed to update Repeat: {}", error);
-					}
-				}
-			}
-
-			if changed_properties.contains_key("Shuffle") {
-				for instance in visible_instances(ShuffleAction::UUID).await {
-					if let Err(error) =
-						update_shuffle(&instance, changed_properties.get("Shuffle")).await
-					{
-						log::error!("Failed to update Shuffle: {}", error);
-					}
-				}
-			}
+		if relevant {
+			update_all().await;
 		}
 	}
 }
@@ -358,7 +343,7 @@ async fn main() -> OpenActionResult<()> {
 	register_action(VolumeUpAction {}).await;
 	register_action(VolumeDownAction {}).await;
 
-	tokio::spawn(watch_album_art());
+	tokio::spawn(watch_players());
 
 	run(std::env::args().collect()).await
 }
