@@ -8,7 +8,9 @@ use futures_util::StreamExt;
 use openaction::*;
 use std::collections::HashMap;
 use zbus::fdo::DBusProxy;
-use zbus::{Connection, MatchRule, MessageStream, MessageType, Proxy};
+use zbus::{
+	CacheProperties, Connection, MatchRule, MessageStream, MessageType, Proxy, ProxyBuilder,
+};
 use zvariant::Value;
 
 async fn fetch_and_convert_to_data_url(url: &str) -> Result<String> {
@@ -38,14 +40,16 @@ async fn session() -> Result<&'static Connection> {
 	Ok(SESSION.get_or_try_init(Connection::session).await?)
 }
 
+// Uncached: a caching proxy subscribes to the player's signals on the shared
+// connection, and one is built for every lookup.
 async fn player_proxy(conn: &Connection, name: String) -> Result<Proxy<'static>> {
-	Ok(Proxy::new(
-		conn,
-		name,
-		"/org/mpris/MediaPlayer2",
-		"org.mpris.MediaPlayer2.Player",
-	)
-	.await?)
+	Ok(ProxyBuilder::new_bare(conn)
+		.destination(name)?
+		.path("/org/mpris/MediaPlayer2")?
+		.interface("org.mpris.MediaPlayer2.Player")?
+		.cache_properties(CacheProperties::No)
+		.build()
+		.await?)
 }
 
 async fn playback_status(conn: &Connection, name: &str) -> Option<String> {
@@ -61,15 +65,16 @@ async fn playback_status(conn: &Connection, name: &str) -> Option<String> {
 /// recently active player, as desktop media controls do), otherwise the first
 /// player that is playing, otherwise the first player.
 async fn find_active_player(conn: &Connection) -> Result<String> {
-	let proxy = Proxy::new(
-		conn,
-		"org.freedesktop.DBus",
-		"/org/freedesktop/DBus",
-		"org.freedesktop.DBus",
-	)
-	.await?;
-
-	let names: Vec<String> = proxy.call("ListNames", &()).await?;
+	let names: Vec<String> = conn
+		.call_method(
+			Some("org.freedesktop.DBus"),
+			"/org/freedesktop/DBus",
+			Some("org.freedesktop.DBus"),
+			"ListNames",
+			&(),
+		)
+		.await?
+		.body()?;
 	let players: Vec<String> = names
 		.into_iter()
 		.filter(|name| name.starts_with(MPRIS_PREFIX))
@@ -245,7 +250,10 @@ async fn update_all() {
 /// Refreshes every visible action whenever any player changes or appears/disappears,
 /// so the actions follow the active player rather than the one found at startup.
 async fn watch_players() {
-	let connection = match session().await {
+	// A connection of its own: zbus holds back a connection's incoming messages
+	// while one of its streams is full, so the method calls update_all() makes on
+	// the shared connection would wait on this stream, which waits on them.
+	let connection = &match Connection::session().await {
 		Ok(conn) => conn,
 		Err(error) => {
 			log::error!("Failed to connect to DBus session: {}", error);
